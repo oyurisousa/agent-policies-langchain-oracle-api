@@ -1,0 +1,28 @@
+[tool.poetry]
+name = "agent-policies-api"
+version = "0.1.0"
+description = "RAG multi-tenant para políticas LGPD — Oracle 23ai + LangChain Oracle"
+authors = []
+package-mode = false
+
+[tool.poetry.dependencies]
+python = "^3.12"
+fastapi = "^0.115"
+uvicorn = {extras = ["standard"], version = "^0.34"}
+oracledb = ">=1.0"
+langchain-oci = "^0.2"
+langchain-community = "^0.3"
+flashrank = "^0.2"
+pypdf = "^5"
+python-docx = "^1"
+oci = "^2.140"
+pydantic-settings = "^2"
+python-multipart = "^0.0.20"
+
+[tool.poetry.group.dev.dependencies]
+pytest = "^8"
+httpx = "^0.28"
+
+[build-system]
+requires = ["poetry-core"]
+build-backend = "poetry.core.masonry.api"
