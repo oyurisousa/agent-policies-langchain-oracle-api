@@ -1,5 +1,6 @@
 import oracledb
 from fastapi import APIRouter, Depends
+from fastapi.responses import StreamingResponse
 
 from app.dependencies import get_db
 from app.middleware.auth import get_tenant_context
@@ -21,6 +22,23 @@ def chat(
         session_id=body.session_id,
         message=body.message,
         conn=conn,
+    )
+
+
+@router.post("/chat/stream")
+def chat_stream(
+    body: ChatRequest,
+    tenant: TenantContext = Depends(get_tenant_context),
+) -> StreamingResponse:
+    return StreamingResponse(
+        chat_service.chat_stream(
+            cnpj=tenant.cnpj,
+            user_id=tenant.user_id,
+            session_id=body.session_id,
+            message=body.message,
+        ),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
 
 

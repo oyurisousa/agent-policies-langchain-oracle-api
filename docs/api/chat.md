@@ -1,6 +1,6 @@
 # API — Chat
 
-Endpoints de conversação RAG e consulta de histórico de sessão. O pipeline de retrieval é gerenciado localmente — multi-query expansion + Flashrank reranking sobre Oracle Vector Store, com LLM via OCI GenAI.
+Endpoints de conversação RAG e consulta de histórico de sessão. O pipeline de retrieval usa multi-query expansion + embeddings paralelos + Flashrank reranking sobre Oracle Vector Store, com LLM via OCI GenAI (Cohere Command R+).
 
 ---
 
@@ -15,7 +15,7 @@ Endpoints de conversação RAG e consulta de histórico de sessão. O pipeline d
 
 ## POST /tenants/chat
 
-Envia uma mensagem e recebe uma resposta gerada com base nos documentos indexados do tenant.
+Envia uma mensagem e recebe a resposta completa (não-streaming) gerada com base nos documentos indexados do tenant.
 
 ### Request body (`application/json`)
 
@@ -49,7 +49,7 @@ Envia uma mensagem e recebe uma resposta gerada com base nos documentos indexado
 | `doc_id` | string | UUID do documento de origem |
 | `title` | string | Nome do arquivo de origem (`filename`) |
 | `source_text` | string | Trecho do chunk usado como contexto |
-| `page_numbers` | array[int] | Sempre `[]` — não disponível com chunking local |
+| `page_numbers` | array[int] | Página(s) de origem do chunk — disponível para PDFs indexados após suporte a page tracking. `[]` para TXT/DOCX ou PDFs antigos. |
 
 `sources` contém os chunks selecionados após multi-query + rerank (até `RETRIEVAL_TOP_K`). O mesmo documento pode aparecer múltiplas vezes se mais de um chunk for relevante.
 
@@ -64,23 +64,70 @@ Envia uma mensagem e recebe uma resposta gerada com base nos documentos indexado
       "doc_id": "f9e8d7c6-uuid",
       "title": "politica-rh-2024.pdf",
       "source_text": "O colaborador tem direito a 30 dias corridos de férias após cada período aquisitivo...",
-      "page_numbers": []
-    },
-    {
-      "doc_id": "f9e8d7c6-uuid",
-      "title": "politica-rh-2024.pdf",
-      "source_text": "O gozo das férias deve ser comunicado com antecedência mínima de 30 dias...",
-      "page_numbers": []
+      "page_numbers": [4]
     }
   ]
 }
 ```
 
-### Nota sobre sessões
+---
 
-A sessão expira após `SESSION_TTL_HOURS` (padrão: 24h). Após a expiração, o backend cria uma nova sessão automaticamente e retorna o novo `session_id`. O histórico da sessão anterior permanece no Oracle mas não é carregado na nova sessão.
+## POST /tenants/chat/stream
 
-Quando `message_count + 2 > SESSION_MAX_MESSAGES` (padrão: 50), a API retorna **400** com instrução para iniciar nova sessão.
+Envia uma mensagem e recebe a resposta via **Server-Sent Events (SSE)**, com tokens transmitidos em tempo real conforme o LLM os gera.
+
+Mesmo contrato de autenticação e sessão do `POST /tenants/chat`.
+
+### Request body (`application/json`)
+
+Idêntico ao `POST /tenants/chat`.
+
+### Response (`text/event-stream`)
+
+A resposta é um stream SSE. Cada linha segue o formato `data: <json>\n\n`. Existem três tipos de evento:
+
+#### Evento `token`
+
+Emitido para cada fragmento de texto gerado pelo LLM.
+
+```
+data: {"type": "token", "content": "Após"}
+data: {"type": "token", "content": " cinco"}
+data: {"type": "token", "content": " tentativas..."}
+```
+
+| Campo | Tipo | Descrição |
+|---|---|---|
+| `type` | string | `"token"` |
+| `content` | string | Fragmento de texto gerado |
+
+#### Evento `done`
+
+Emitido uma única vez ao final do stream, após todos os tokens e após salvar a mensagem no banco.
+
+```
+data: {"type": "done", "session_id": "a1b2c3d4-uuid", "sources": [...]}
+```
+
+| Campo | Tipo | Descrição |
+|---|---|---|
+| `type` | string | `"done"` |
+| `session_id` | string | ID da sessão (nova ou existente) |
+| `sources` | array | Mesmo schema de `sources` do endpoint não-streaming |
+
+#### Evento `error`
+
+Emitido quando há erro antes ou durante a geração (ex: limite de sessão atingido).
+
+```
+data: {"type": "error", "message": "Limite de mensagens da sessão atingido."}
+```
+
+### Notas de implementação
+
+- Use `fetch` com leitura incremental do `ReadableStream` — `EventSource` não suporta POST.
+- O retrieval (embedding + SQL) ocorre antes do primeiro token; espere alguns segundos antes do stream iniciar.
+- O evento `done` sempre é emitido, mesmo que `sources` seja vazio.
 
 ---
 
@@ -141,3 +188,11 @@ Retorna o histórico completo de mensagens de uma sessão.
   ]
 }
 ```
+
+---
+
+## Nota sobre sessões
+
+A sessão expira após `SESSION_TTL_HOURS` (padrão: 24h). Após a expiração, o backend cria uma nova sessão automaticamente e retorna o novo `session_id`.
+
+Quando `message_count + 2 > SESSION_MAX_MESSAGES` (padrão: 50), a API retorna **400** (non-streaming) ou evento `error` (streaming) com instrução para iniciar nova sessão.

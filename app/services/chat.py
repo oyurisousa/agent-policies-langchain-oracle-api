@@ -1,8 +1,9 @@
 import array
 import json
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Generator
 from uuid import uuid4
 
 logger = logging.getLogger(__name__)
@@ -10,11 +11,8 @@ logger = logging.getLogger(__name__)
 import oracledb
 from fastapi import HTTPException
 from langchain_community.document_compressors.flashrank_rerank import FlashrankRerank
-from langchain_core.callbacks import CallbackManagerForRetrieverRun
 from langchain_core.documents import Document as LCDocument
 from langchain_core.messages import HumanMessage
-from langchain_core.retrievers import BaseRetriever
-from pydantic import ConfigDict
 
 from app.config import settings
 from app.models.schemas import ChatResponse, ChatSource, MessageItem, SessionHistoryResponse
@@ -27,51 +25,6 @@ def _read_clob(val: Any) -> str:
     if hasattr(val, "read"):
         return val.read()
     return str(val)
-
-
-class OracleTenantRetriever(BaseRetriever):
-    model_config = ConfigDict(arbitrary_types_allowed=True)
-
-    conn: oracledb.Connection
-    embeddings: Any
-    cnpj: str
-    k: int
-
-    def _get_relevant_documents(
-        self,
-        query: str,
-        *,
-        run_manager: CallbackManagerForRetrieverRun,
-    ) -> list[LCDocument]:
-        query_vector = self.embeddings.embed_query(query)
-        vec = array.array("f", query_vector)
-
-        cursor = self.conn.cursor()
-        cursor.execute(
-            """
-            SELECT text, metadata
-            FROM POLICIES_CHUNKS
-            WHERE cnpj = :1
-            ORDER BY VECTOR_DISTANCE(embedding, :2, COSINE)
-            FETCH FIRST :3 ROWS ONLY
-            """,
-            [self.cnpj, vec, self.k],
-        )
-        rows = cursor.fetchall()
-        cursor.close()
-
-        docs = []
-        for row in rows:
-            text = _read_clob(row[0])
-            meta_str = _read_clob(row[1])
-            metadata = json.loads(meta_str) if meta_str else {}
-            docs.append(LCDocument(page_content=text, metadata=metadata))
-
-        logger.info("[retriever] query=%r | sql_rows=%d", query[:60], len(rows))
-        for i, d in enumerate(docs):
-            logger.info("[retriever]   chunk[%d] doc_id=%s idx=%s | %r", i, d.metadata.get("doc_id","?")[:8], d.metadata.get("chunk_index","?"), d.page_content[:80])
-
-        return docs
 
 
 def _generate_query_variants(message: str, n: int) -> list[str]:
@@ -87,26 +40,67 @@ def _generate_query_variants(message: str, n: int) -> list[str]:
     return lines[:n]
 
 
-def _retrieve_chunks(
-    cnpj: str,
-    message: str,
-    conn: oracledb.Connection,
-) -> list[LCDocument]:
+def _fetch_docs_for_vector(cnpj: str, vector: list[float], k: int) -> list[LCDocument]:
+    """Run vector similarity search using its own connection acquired from the pool."""
+    from app.db.oracle import get_pool
+
+    vec = array.array("f", vector)
+    conn = get_pool().acquire()
+    try:
+        cursor = conn.cursor()
+
+        # Count total chunks for this tenant to verify indexing
+        cursor.execute("SELECT COUNT(*) FROM POLICIES_CHUNKS WHERE cnpj = :1", [cnpj])
+        total_chunks = cursor.fetchone()[0]
+        logger.info("[retriever] cnpj=%s | total_chunks_in_db=%d", cnpj, total_chunks)
+
+        # Show what cnpj values actually exist in the table
+        cursor.execute("SELECT DISTINCT cnpj, COUNT(*) FROM POLICIES_CHUNKS GROUP BY cnpj")
+        existing = cursor.fetchall()
+        logger.info("[retriever] all_cnpjs_in_db=%s", existing)
+
+        cursor.execute(
+            """
+            SELECT text, metadata
+            FROM POLICIES_CHUNKS
+            WHERE cnpj = :1
+            ORDER BY VECTOR_DISTANCE(embedding, :2, COSINE)
+            FETCH FIRST :3 ROWS ONLY
+            """,
+            [cnpj, vec, k],
+        )
+        rows = cursor.fetchall()
+        cursor.close()
+        logger.info("[retriever] cnpj=%s | sql_returned=%d rows", cnpj, len(rows))
+
+        docs = []
+        for row in rows:
+            text = _read_clob(row[0])
+            meta_str = _read_clob(row[1])
+            metadata = json.loads(meta_str) if meta_str else {}
+            docs.append(LCDocument(page_content=text, metadata=metadata))
+        return docs
+    finally:
+        conn.close()
+
+
+def _retrieve_chunks(cnpj: str, message: str) -> list[LCDocument]:
     embeddings = get_embeddings()
-
-    base_retriever = OracleTenantRetriever(
-        conn=conn,
-        embeddings=embeddings,
-        cnpj=cnpj,
-        k=settings.RETRIEVAL_FETCH_K,
-    )
-
-    # Multi-query: retrieve for original + generated variants, deduplicate
-    logger.info("[chat] original_query=%r | cnpj=%s", message, cnpj)
-    all_docs: dict[str, LCDocument] = {}
     queries = [message] + _generate_query_variants(message, settings.MULTIQUERY_VARIANTS)
-    for q in queries:
-        for doc in base_retriever.invoke(q):
+
+    logger.info("[chat] original_query=%r | cnpj=%s | total_queries=%d", message[:60], cnpj, len(queries))
+
+    # Parallel embed_query calls — SEARCH_QUERY input_type, required for Cohere retrieval.
+    # embed_documents uses SEARCH_DOCUMENT, which breaks cosine similarity against indexed chunks.
+    all_docs: dict[str, LCDocument] = {}
+    with ThreadPoolExecutor(max_workers=len(queries)) as pool:
+        vectors = list(pool.map(embeddings.embed_query, queries))
+        doc_lists = list(pool.map(
+            lambda v: _fetch_docs_for_vector(cnpj, v, settings.RETRIEVAL_FETCH_K),
+            vectors,
+        ))
+    for docs_for_query in doc_lists:
+        for doc in docs_for_query:
             key = doc.metadata.get("doc_id", "") + str(doc.metadata.get("chunk_index", ""))
             all_docs[key] = doc
 
@@ -116,13 +110,20 @@ def _retrieve_chunks(
     if not candidate_docs:
         return []
 
-    # Rerank with Flashrank
     compressor = FlashrankRerank(top_n=settings.RETRIEVAL_TOP_K)
-    docs = compressor.compress_documents(candidate_docs, message)
+    reranked = compressor.compress_documents(candidate_docs, message)
 
-    logger.info("[chat] final docs after rerank: %d", len(docs))
+    docs = [
+        d for d in reranked
+        if d.metadata.get("relevance_score", 1.0) >= settings.RETRIEVAL_SCORE_THRESHOLD
+    ]
+
+    logger.info("[chat] final docs after rerank+filter: %d/%d (threshold=%.2f)",
+                len(docs), len(reranked), settings.RETRIEVAL_SCORE_THRESHOLD)
     for i, d in enumerate(docs):
-        logger.info("[chat]   final[%d] chunk_index=%s | %r", i, d.metadata.get("chunk_index", "?"), d.page_content[:80])
+        logger.info("[chat]   final[%d] chunk_index=%s score=%.3f | %r",
+                    i, d.metadata.get("chunk_index", "?"),
+                    d.metadata.get("relevance_score", -1), d.page_content[:80])
     return docs
 
 
@@ -251,7 +252,7 @@ def chat_with_session(
             detail="Limite de mensagens da sessão atingido. Inicie uma nova sessão.",
         )
 
-    docs = _retrieve_chunks(cnpj, message, conn)
+    docs = _retrieve_chunks(cnpj, message)
     prompt = _build_prompt(message, docs, history)
 
     llm = get_llm()
@@ -265,7 +266,11 @@ def chat_with_session(
             doc_id=doc.metadata.get("doc_id", ""),
             title=doc.metadata.get("filename", ""),
             source_text=doc.page_content,
-            page_numbers=[],
+            page_numbers=(
+                [doc.metadata["page_number"]]
+                if doc.metadata.get("page_number") is not None
+                else []
+            ),
         )
         for doc in docs
     ]
@@ -275,6 +280,72 @@ def chat_with_session(
         answer=answer,
         sources=sources,
     )
+
+
+def chat_stream(
+    cnpj: str,
+    user_id: str,
+    session_id: str | None,
+    message: str,
+) -> Generator[str, None, None]:
+    from app.db.oracle import get_pool
+
+    conn = get_pool().acquire()
+    try:
+        yield from _chat_stream_inner(cnpj, user_id, session_id, message, conn)
+    finally:
+        conn.close()
+
+
+def _chat_stream_inner(
+    cnpj: str,
+    user_id: str,
+    session_id: str | None,
+    message: str,
+    conn: oracledb.Connection,
+) -> Generator[str, None, None]:
+    resolved_session_id, history = _load_or_create_session(cnpj, user_id, session_id, conn)
+
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT message_count FROM sessions WHERE session_id = :1",
+        [resolved_session_id],
+    )
+    row = cursor.fetchone()
+    cursor.close()
+
+    if row and row[0] + 2 > settings.SESSION_MAX_MESSAGES:
+        yield f"data: {json.dumps({'type': 'error', 'message': 'Limite de mensagens da sessão atingido. Inicie uma nova sessão.'})}\n\n"
+        return
+
+    docs = _retrieve_chunks(cnpj, message)
+    prompt = _build_prompt(message, docs, history)
+
+    llm = get_llm()
+    full_answer = ""
+
+    for chunk in llm.stream(prompt):
+        token = chunk.content
+        if token:
+            full_answer += token
+            yield f"data: {json.dumps({'type': 'token', 'content': token})}\n\n"
+
+    _save_messages(resolved_session_id, message, full_answer, conn)
+
+    sources_data = [
+        {
+            "doc_id": doc.metadata.get("doc_id", ""),
+            "title": doc.metadata.get("filename", ""),
+            "source_text": doc.page_content,
+            "page_numbers": (
+                [doc.metadata["page_number"]]
+                if doc.metadata.get("page_number") is not None
+                else []
+            ),
+        }
+        for doc in docs
+    ]
+    yield f"data: {json.dumps({'type': 'done', 'session_id': resolved_session_id, 'sources': sources_data})}\n\n"
 
 
 def get_session_messages(

@@ -53,6 +53,20 @@ def extract_text(file_content: bytes, content_type: str) -> str:
     )
 
 
+def _extract_pdf_chunks_with_pages(
+    file_content: bytes, chunk_size: int, chunk_overlap: int
+) -> list[tuple[int, str]]:
+    """Extract PDF text page by page, returning (page_number, chunk_text) pairs."""
+    reader = PdfReader(BytesIO(file_content))
+    result: list[tuple[int, str]] = []
+    for page_num, page in enumerate(reader.pages, start=1):
+        page_text = page.extract_text() or ""
+        if page_text.strip():
+            for chunk in chunk_text(page_text, chunk_size, chunk_overlap):
+                result.append((page_num, chunk))
+    return result
+
+
 def chunk_text(text: str, chunk_size: int, chunk_overlap: int) -> list[str]:
     if not text:
         return []
@@ -155,13 +169,28 @@ def _index_document_background(
 
         _set_progress(conn, doc_id, 10)
 
-        chunks = chunk_text(text, settings.CHUNK_SIZE, settings.CHUNK_OVERLAP)
-        if not chunks:
+        if content_type == _CONTENT_TYPE_PDF:
+            page_chunks = _extract_pdf_chunks_with_pages(
+                file_content, settings.CHUNK_SIZE, settings.CHUNK_OVERLAP
+            )
+            chunks_with_meta: list[tuple[str, int | None]] = [
+                (chunk, page_num) for page_num, chunk in page_chunks
+            ]
+            page_dist: dict[int, int] = {}
+            for _, pn in chunks_with_meta:
+                if pn is not None:
+                    page_dist[pn] = page_dist.get(pn, 0) + 1
+            logger.info("[indexer] doc_id=%s pdf_pages_with_chunks=%s", doc_id, page_dist)
+        else:
+            plain_chunks = chunk_text(text, settings.CHUNK_SIZE, settings.CHUNK_OVERLAP)
+            chunks_with_meta = [(chunk, None) for chunk in plain_chunks]
+
+        if not chunks_with_meta:
             logger.warning("[indexer] no chunks extracted doc_id=%s", doc_id)
             _mark_failed(conn, doc_id)
             return
 
-        logger.info("[indexer] doc_id=%s chunks=%d", doc_id, len(chunks))
+        logger.info("[indexer] doc_id=%s total_chunks=%d cnpj=%s", doc_id, len(chunks_with_meta), cnpj)
         _set_progress(conn, doc_id, 30)
 
         lc_docs = [
@@ -172,10 +201,12 @@ def _index_document_background(
                     "doc_id": doc_id,
                     "chunk_index": i,
                     "filename": filename,
+                    **({"page_number": page_num} if page_num is not None else {}),
                 },
             )
-            for i, chunk in enumerate(chunks)
+            for i, (chunk, page_num) in enumerate(chunks_with_meta)
         ]
+        chunks = [c for c, _ in chunks_with_meta]  # plain list for chunk_count
         ids = [f"{doc_id}_{i}" for i in range(len(lc_docs))]
 
         vector_store = _get_vector_store(conn)
@@ -186,11 +217,15 @@ def _index_document_background(
             batch_ids = ids[batch_start : batch_start + _EMBED_BATCH_SIZE]
             vector_store.add_documents(batch, ids=batch_ids)
             cursor = conn.cursor()
-            cursor.executemany(
-                "UPDATE policies_chunks SET cnpj = :1 WHERE id = :2",
-                [(cnpj, chunk_id) for chunk_id in batch_ids],
+            cursor.execute(
+                "UPDATE policies_chunks SET cnpj = JSON_VALUE(metadata, '$.cnpj') "
+                "WHERE JSON_VALUE(metadata, '$.doc_id') = :1 AND cnpj IS NULL",
+                [doc_id],
             )
+            rows_updated = cursor.rowcount
             conn.commit()
+            logger.info("[indexer] doc_id=%s batch=%d-%d cnpj_updated=%d rows",
+                        doc_id, batch_start, batch_start + len(batch) - 1, rows_updated)
             cursor.close()
             pct = 30 + int(60 * (batch_start + len(batch)) / total)
             _set_progress(conn, doc_id, min(pct, 89))
@@ -319,10 +354,11 @@ def delete_document(
         if exc.status != 404:
             raise
 
-    if chunk_count > 0:
-        ids_to_delete = [f"{doc_id}_{i}" for i in range(chunk_count)]
-        vector_store = _get_vector_store(conn)
-        vector_store.delete(ids=ids_to_delete)
+    cursor.execute(
+        "DELETE FROM policies_chunks WHERE JSON_VALUE(metadata, '$.doc_id') = :1",
+        [doc_id],
+    )
+    logger.info("[delete] doc_id=%s chunks_deleted=%d", doc_id, cursor.rowcount)
 
     cursor.execute(
         "DELETE FROM documents WHERE cnpj = :1 AND doc_id = :2",

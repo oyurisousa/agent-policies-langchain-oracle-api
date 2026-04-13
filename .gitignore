@@ -5,3 +5,4 @@ __pycache__/
 app/secrets/
 Wallet_*/
 *.db
+/wallet_prod

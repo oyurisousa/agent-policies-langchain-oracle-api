@@ -26,7 +26,8 @@ class Settings(BaseSettings):
     CHUNK_SIZE: int = 1800
     CHUNK_OVERLAP: int = 150
     RETRIEVAL_FETCH_K: int = 20
-    RETRIEVAL_TOP_K: int = 5
+    RETRIEVAL_TOP_K: int = 8
+    RETRIEVAL_SCORE_THRESHOLD: float = 0.1
     MULTIQUERY_VARIANTS: int = 3
 
     ADMIN_SERVICE_KEY: str
